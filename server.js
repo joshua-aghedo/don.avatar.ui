@@ -50,8 +50,9 @@ app.get('/api/speech-token', async (req, res) => {
 // ── Serve Vite production build ───────────────────────────────────────────────
 app.use(express.static(path.join(__dirname, 'dist')));
 
-// SPA fallback — all unmatched routes serve index.html
-app.get('*', (_req, res) => {
+// SPA fallback — all unmatched routes serve index.html.
+// Express 5 (path-to-regexp v8) requires a *named* wildcard; a bare '*' throws.
+app.get('/*splat', (_req, res) => {
   res.sendFile(path.join(__dirname, 'dist', 'index.html'));
 });
 

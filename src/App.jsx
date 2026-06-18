@@ -38,33 +38,52 @@ const SendIcon = () => (
   </svg>
 );
 
-// Azure viseme IDs (0-21) → Ready Player Me blend shape names
-const AZURE_VISEME_TO_RPM = {
-  0:  'sil',  // silence
-  1:  'aa',   // æ ə ʌ
-  2:  'aa',   // aa
-  3:  'oh',   // ɔ
-  4:  'ih',   // ɛ ʊ
-  5:  'ih',   // ɝ
-  6:  'ih',   // j i ɪ
-  7:  'ou',   // w u
-  8:  'oh',   // o
-  9:  'aa',   // aʊ
-  10: 'oh',   // ɔɪ
-  11: 'aa',   // aɪ
-  12: 'nn',   // h
-  13: 'nn',   // ɹ
-  14: 'nn',   // l
-  15: 'sil',  // s z
-  16: 'ih',   // ʃ tʃ dʒ ʒ
-  17: 'FF',   // ð (dental → FF closest)
-  18: 'FF',   // f v
-  19: 'nn',   // d t n
-  20: 'kk',   // k g ŋ
-  21: 'PP',   // p b m
+// Azure viseme IDs (0-21) → Oculus / Ready Player Me viseme blend shapes.
+// josh.glb exposes the full 15-viseme Oculus set
+// (CH DD E FF PP RR SS TH aa ih kk nn oh ou sil), so every Azure viseme maps
+// to a phonetically correct mouth shape. The old mapping collapsed s/z to
+// silence and folded sh/ch/th/r into the wrong shapes — that's gone now.
+const AZURE_VISEME_TO_OCULUS = {
+  0:  'sil', //              silence
+  1:  'aa',  // æ ə ʌ        bat, the, but
+  2:  'aa',  // ɑ            father
+  3:  'oh',  // ɔ            thought
+  4:  'E',   // ɛ ʊ          bed, book
+  5:  'RR',  // ɝ            bird (r-coloured)
+  6:  'ih',  // j i ɪ        yes, ease, it
+  7:  'ou',  // w u          we, you
+  8:  'oh',  // o            go
+  9:  'aa',  // aʊ           how
+  10: 'oh',  // ɔɪ           boy
+  11: 'aa',  // aɪ           my
+  12: 'aa',  // h            he (mouth opens toward the following vowel)
+  13: 'RR',  // ɹ            red
+  14: 'nn',  // l            let (tongue tip up)
+  15: 'SS',  // s z          see, zoo  ← was wrongly 'sil'
+  16: 'CH',  // ʃ tʃ dʒ ʒ    she, church, judge
+  17: 'TH',  // ð            then
+  18: 'FF',  // f v          for, very
+  19: 'DD',  // d t n        dig, top, no
+  20: 'kk',  // k g ŋ        cat, go, sing
+  21: 'PP',  // p b m        put, big, my
 };
 
-const ALL_RPM_VISEMES = ['PP', 'kk', 'ih', 'aa', 'oh', 'ou', 'FF', 'nn', 'sil'];
+// Every viseme morph we drive — used to relax the inactive ones toward 0 each
+// frame. 'sil' is deliberately omitted: silence means "rest pose", which for a
+// normal face mesh is already a closed, neutral mouth, so we just let
+// everything fall to 0 rather than driving a dedicated silence shape.
+const ALL_VISEMES = ['CH', 'DD', 'E', 'FF', 'PP', 'RR', 'SS', 'TH', 'aa', 'ih', 'kk', 'nn', 'oh', 'ou'];
+
+// --- Lip-sync tuning (seconds) ---
+// Mouth shapes read more naturally when they lead the audio a hair; this also
+// absorbs decode/render latency.
+const VISEME_LEAD = 0.04;
+// Crossfade window between consecutive visemes. Auto-shrinks for very short
+// phonemes so rapid speech still gets crisp, distinct shapes.
+const VISEME_BLEND = 0.07;
+// Exponential-smoothing time constant: kills frame jitter and rounds transition
+// corners without adding visible lag. Applied frame-rate-independently.
+const SMOOTH_TAU = 0.025;
 
 // Call Azure TTS and collect viseme events alongside the audio ArrayBuffer.
 // audioOffset is in 100-nanosecond ticks → divide by 10,000,000 for seconds.
@@ -101,15 +120,160 @@ async function synthesizeSpeech(text) {
   });
 }
 
-function TalkingAvatar({ ttsPayload, onEnded, onLoad }) {
-  const { scene } = useGLTF('/avatars/josh.glb');
-  const faceMeshes    = useRef([]);
-  const audioCtxRef   = useRef(null);
-  const sourceRef     = useRef(null);
-  const startTimeRef  = useRef(0);
-  const visemesRef    = useRef([]);
+// ──────────────────────────────────────────────────────────────────────────
+// Audio is owned at the App level (not inside the 3D avatar) so it plays in
+// BOTH the avatar and the voice-orb views. This hook owns the AudioContext,
+// plays each TTS clip, and taps the signal with an AnalyserNode the orb reads
+// for its pulse. The avatar's viseme loop reads startTimeRef/playingRef.
+// ──────────────────────────────────────────────────────────────────────────
+function useSpeechAudio(ttsPayload, onEnded) {
+  const audioCtxRef  = useRef(null);
+  const analyserRef  = useRef(null);
+  const sourceRef    = useRef(null);
+  const startTimeRef = useRef(0);
+  const playingRef   = useRef(false);
+  const onEndedRef   = useRef(onEnded);
+  onEndedRef.current = onEnded;
 
   useEffect(() => {
+    // Stop whatever is currently playing
+    if (sourceRef.current) { try { sourceRef.current.stop(); } catch {} sourceRef.current = null; }
+    playingRef.current = false;
+    if (!ttsPayload) return;
+
+    let cancelled = false;
+    const ctx = audioCtxRef.current || (audioCtxRef.current = new AudioContext());
+    ctx.resume?.();
+    // One analyser for the whole session, sitting between source and speakers
+    if (!analyserRef.current) {
+      const an = ctx.createAnalyser();
+      an.fftSize = 1024;
+      an.smoothingTimeConstant = 0.82;
+      an.connect(ctx.destination);
+      analyserRef.current = an;
+    }
+    // slice(0) copies the ArrayBuffer before decodeAudioData detaches it
+    ctx.decodeAudioData(ttsPayload.audioData.slice(0))
+      .then((buffer) => {
+        if (cancelled) return;
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(analyserRef.current);
+        startTimeRef.current = ctx.currentTime;
+        src.start(0);
+        sourceRef.current = src;
+        playingRef.current = true;
+        src.onended = () => {
+          if (cancelled) return;
+          sourceRef.current = null;
+          playingRef.current = false;
+          onEndedRef.current?.();
+        };
+      })
+      .catch(console.error);
+
+    return () => {
+      cancelled = true;
+      if (sourceRef.current) { try { sourceRef.current.stop(); } catch {} sourceRef.current = null; }
+      playingRef.current = false;
+    };
+  }, [ttsPayload]);
+
+  return { audioCtxRef, analyserRef, startTimeRef, playingRef };
+}
+
+// Taps the microphone into an analyser while `active`, so the orb reacts to the
+// user's voice the way ChatGPT's does. Reuses the shared AudioContext and never
+// connects to the speakers (no echo). Failures degrade silently to idle motion.
+function useMicAudio(active, audioCtxRef) {
+  const analyserRef = useRef(null);
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false, stream = null, src = null;
+    navigator.mediaDevices?.getUserMedia({ audio: true })
+      .then((s) => {
+        if (cancelled) { s.getTracks().forEach((t) => t.stop()); return; }
+        stream = s;
+        const ctx = audioCtxRef.current || (audioCtxRef.current = new AudioContext());
+        ctx.resume?.();
+        const an = ctx.createAnalyser();
+        an.fftSize = 1024;
+        an.smoothingTimeConstant = 0.82;
+        src = ctx.createMediaStreamSource(stream);
+        src.connect(an); // analyser only — not to destination
+        analyserRef.current = an;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      try { src?.disconnect(); } catch {}
+      analyserRef.current = null;
+      stream?.getTracks().forEach((t) => t.stop());
+    };
+  }, [active]);
+  return analyserRef;
+}
+
+// ChatGPT-style voice orb: a soft, cloudy blue-white sphere that breathes when
+// idle and swells/glows with the live audio level — assistant speech, or the
+// user's mic while listening. All motion is CSS; this component only feeds a
+// smoothed amplitude into the --amp custom property each animation frame.
+const ORB_FFT = 1024;
+function VoiceOrb({ ttsAnalyserRef, micAnalyserRef, isSpeaking, isListening }) {
+  const orbRef = useRef(null);
+  const ampRef = useRef(0);
+
+  useEffect(() => {
+    let raf;
+    const buf = new Uint8Array(ORB_FFT);
+    const tick = () => {
+      const analyser = isSpeaking ? ttsAnalyserRef.current
+                     : isListening ? micAnalyserRef.current
+                     : null;
+      let target = 0;
+      if (analyser) {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+        target = Math.min(1, Math.sqrt(sum / buf.length) * 3.2);
+      }
+      // Fast attack, slow release — lively without flicker
+      const cur = ampRef.current;
+      ampRef.current = cur + (target - cur) * (target > cur ? 0.35 : 0.08);
+      orbRef.current?.style.setProperty('--amp', ampRef.current.toFixed(3));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isSpeaking, isListening, ttsAnalyserRef, micAnalyserRef]);
+
+  return (
+    <div className="orb-stage">
+      <div
+        ref={orbRef}
+        className={`orb ${isSpeaking ? 'orb--speaking' : ''} ${isListening ? 'orb--listening' : ''}`}
+        style={{ '--amp': 0 }}
+      >
+        <div className="orb__glow" />
+        <div className="orb__core">
+          <div className="orb__cloud orb__cloud--a" />
+          <div className="orb__cloud orb__cloud--b" />
+          <div className="orb__cloud orb__cloud--c" />
+          <div className="orb__sheen" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TalkingAvatar({ visemes, audioCtxRef, startTimeRef, playingRef, onLoad }) {
+  const { scene } = useGLTF('/avatars/josh.glb');
+  const faceMeshes = useRef([]);
+  const visemesRef = useRef([]);
+  const blinkRef   = useRef({ next: 2 + Math.random() * 3, t: -1 });
+
+  useEffect(() => {
+    faceMeshes.current = [];
     scene.traverse((child) => {
       if (child.isMesh && child.morphTargetDictionary) faceMeshes.current.push(child);
       if (child.isBone) {
@@ -123,70 +287,75 @@ function TalkingAvatar({ ttsPayload, onEnded, onLoad }) {
     onLoad?.();
   }, [scene]);
 
-  useEffect(() => {
-    // Stop any currently playing audio
-    if (sourceRef.current) {
-      try { sourceRef.current.stop(); } catch {}
-      sourceRef.current = null;
-    }
-    if (!ttsPayload) {
-      visemesRef.current = [];
-      return;
-    }
-    let cancelled = false;
-    const { audioData, visemes } = ttsPayload;
-    visemesRef.current = visemes;
-    const ctx = audioCtxRef.current || (audioCtxRef.current = new AudioContext());
-    // slice(0) copies the ArrayBuffer before decodeAudioData detaches it
-    ctx.decodeAudioData(audioData.slice(0))
-      .then((buffer) => {
-        if (cancelled) return;
-        const source = ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(ctx.destination);
-        startTimeRef.current = ctx.currentTime;
-        source.start(0);
-        sourceRef.current = source;
-        source.onended = () => {
-          if (!cancelled) { sourceRef.current = null; onEnded?.(); }
-        };
-      })
-      .catch(console.error);
-    return () => {
-      cancelled = true;
-      if (sourceRef.current) {
-        try { sourceRef.current.stop(); } catch {}
-        sourceRef.current = null;
-      }
-    };
-  }, [ttsPayload]);
+  // Mirror the active viseme track into a ref for the render loop. Audio
+  // playback lives in the parent (useSpeechAudio) so speech keeps playing
+  // regardless of which view — avatar or orb — is mounted.
+  useEffect(() => { visemesRef.current = visemes ?? []; }, [visemes]);
 
-  useFrame(() => {
-    if (faceMeshes.current.length === 0) return;
-    let targetBlendshape = 'sil';
+  useFrame((_state, delta) => {
+    const meshes = faceMeshes.current;
+    if (meshes.length === 0) return;
+    const dt = Math.min(delta, 0.1); // clamp big gaps (e.g. backgrounded tab)
+
+    // ── 1. Resolve viseme targets via a time-based crossfade ──
+    // Each Azure viseme is a keyframe; we hold the current shape, then ramp into
+    // the next one over the final VISEME_BLEND of the segment. The next segment
+    // then starts already at full weight, so transitions are continuous — no
+    // snapping, no single-shape winner-take-all.
+    const targets = {}; // viseme name → target weight (0..1)
     const ctx = audioCtxRef.current;
-    if (ctx && sourceRef.current && visemesRef.current.length > 0) {
-      const elapsed = ctx.currentTime - startTimeRef.current;
-      // Find the last viseme whose start time has passed
-      let active = null;
-      for (const v of visemesRef.current) {
-        if (v.timeSeconds <= elapsed) active = v; else break;
+    const visemes = visemesRef.current;
+    if (ctx && playingRef.current && visemes.length > 0) {
+      const elapsed = ctx.currentTime - startTimeRef.current + VISEME_LEAD;
+      let i = -1;
+      for (let k = 0; k < visemes.length; k++) {
+        if (visemes[k].timeSeconds <= elapsed) i = k; else break;
       }
-      if (active) targetBlendshape = AZURE_VISEME_TO_RPM[active.visemeId] ?? 'sil';
+      if (i >= 0) {
+        const cur = AZURE_VISEME_TO_OCULUS[visemes[i].visemeId] ?? 'sil';
+        const nextV = visemes[i + 1];
+        const next = nextV ? (AZURE_VISEME_TO_OCULUS[nextV.visemeId] ?? 'sil') : 'sil';
+        const segStart = visemes[i].timeSeconds;
+        const segEnd = nextV ? nextV.timeSeconds : segStart + 0.18;
+        const blend = Math.min(VISEME_BLEND, (segEnd - segStart) * 0.5);
+        let wNext = 0;
+        if (blend > 0 && elapsed > segEnd - blend) {
+          wNext = (elapsed - (segEnd - blend)) / blend; // 0 → 1 into next shape
+        }
+        const wCur = 1 - wNext;
+        if (cur !== 'sil') targets[cur] = (targets[cur] || 0) + wCur;
+        if (next !== 'sil') targets[next] = (targets[next] || 0) + wNext;
+      }
     }
-    faceMeshes.current.forEach((mesh) => {
-      const morphDict  = mesh.morphTargetDictionary;
-      const morphArray = mesh.morphTargetInfluences;
-      ALL_RPM_VISEMES.forEach((visemeName) => {
-        const idx = morphDict[visemeName];
+
+    // ── 2. Idle eye blink (randomized, smooth sine envelope) ──
+    const blink = blinkRef.current;
+    let blinkW = 0;
+    if (blink.t >= 0) {
+      blink.t += dt;
+      const DUR = 0.14;
+      if (blink.t >= DUR) { blink.t = -1; blink.next = 2.5 + Math.random() * 3.5; }
+      else blinkW = Math.sin((blink.t / DUR) * Math.PI); // 0 → 1 → 0
+    } else {
+      blink.next -= dt;
+      if (blink.next <= 0) blink.t = 0;
+    }
+
+    // ── 3. Apply to every face mesh with frame-rate-independent smoothing ──
+    const k = 1 - Math.exp(-dt / SMOOTH_TAU);
+    meshes.forEach((mesh) => {
+      const dict = mesh.morphTargetDictionary;
+      const infl = mesh.morphTargetInfluences;
+      ALL_VISEMES.forEach((name) => {
+        const idx = dict[name];
         if (idx !== undefined) {
-          morphArray[idx] = THREE.MathUtils.lerp(
-            morphArray[idx],
-            visemeName === targetBlendshape ? 1 : 0,
-            0.25
-          );
+          infl[idx] = THREE.MathUtils.lerp(infl[idx], targets[name] || 0, k);
         }
       });
+      // Blink is already a smooth envelope, so set it directly.
+      const bl = dict.eyeBlinkLeft, br = dict.eyeBlinkRight;
+      if (bl !== undefined) infl[bl] = blinkW;
+      if (br !== undefined) infl[br] = blinkW;
     });
   });
 
@@ -203,9 +372,16 @@ export default function App() {
   const [ttsPayload, setTtsPayload] = useState(null); // { audioData, visemes }
   const [micError, setMicError] = useState('');
   const [isSceneLoaded, setIsSceneLoaded] = useState(false);
+  const [viewMode, setViewMode] = useState('voice'); // 'avatar' | 'voice'
   const recognitionRef = useRef(null);
   const transcriptRef = useRef('');
   const messagesEndRef = useRef(null);
+
+  // Audio is owned here (not inside the 3D avatar) so speech plays in either
+  // view and both the avatar (visemes) and the orb (amplitude) can read it.
+  const { audioCtxRef, analyserRef, startTimeRef, playingRef } =
+    useSpeechAudio(ttsPayload, () => setIsAvatarSpeaking(false));
+  const micAnalyserRef = useMicAudio(isListening, audioCtxRef);
 
   // Auto-scroll chat to bottom on new messages
   useEffect(() => {
@@ -369,26 +545,59 @@ export default function App() {
           </header>
 
           <div className="av-scene">
-            {isAvatarSpeaking && <div className="av-glow" />}
-            {!isSceneLoaded && (
-              <div className="av-loading">
-                <div className="av-loading__spinner" />
-                <span>Loading avatar…</span>
-              </div>
+            {viewMode === 'avatar' && isAvatarSpeaking && <div className="av-glow" />}
+
+            <div className="view-toggle" role="tablist" aria-label="Avatar or voice view">
+              <button
+                role="tab"
+                aria-selected={viewMode === 'avatar'}
+                className={`view-toggle__btn ${viewMode === 'avatar' ? 'view-toggle__btn--active' : ''}`}
+                onClick={() => setViewMode('avatar')}
+              >
+                Avatar
+              </button>
+              <button
+                role="tab"
+                aria-selected={viewMode === 'voice'}
+                className={`view-toggle__btn ${viewMode === 'voice' ? 'view-toggle__btn--active' : ''}`}
+                onClick={() => setViewMode('voice')}
+              >
+                Voice
+              </button>
+            </div>
+
+            {viewMode === 'avatar' ? (
+              <>
+                {!isSceneLoaded && (
+                  <div className="av-loading">
+                    <div className="av-loading__spinner" />
+                    <span>Loading avatar…</span>
+                  </div>
+                )}
+                <Canvas camera={{ position: [0, 0.1, 2.8], fov: 20 }}>
+                  <ambientLight intensity={0.7} />
+                  <directionalLight position={[0, 2, 3]} intensity={0.8} />
+                  <Environment preset="city" />
+                  <Suspense fallback={null}>
+                    <TalkingAvatar
+                      visemes={ttsPayload?.visemes}
+                      audioCtxRef={audioCtxRef}
+                      startTimeRef={startTimeRef}
+                      playingRef={playingRef}
+                      onLoad={() => setIsSceneLoaded(true)}
+                    />
+                  </Suspense>
+                  <OrbitControls enableZoom={false} enablePan={false} enableRotate={false} target={[0, 0.05, 0]} />
+                </Canvas>
+              </>
+            ) : (
+              <VoiceOrb
+                ttsAnalyserRef={analyserRef}
+                micAnalyserRef={micAnalyserRef}
+                isSpeaking={isAvatarSpeaking}
+                isListening={isListening}
+              />
             )}
-            <Canvas camera={{ position: [0, 0.1, 2.8], fov: 20 }}>
-              <ambientLight intensity={0.7} />
-              <directionalLight position={[0, 2, 3]} intensity={0.8} />
-              <Environment preset="city" />
-              <Suspense fallback={null}>
-                <TalkingAvatar
-                  ttsPayload={ttsPayload}
-                  onEnded={() => setIsAvatarSpeaking(false)}
-                  onLoad={() => setIsSceneLoaded(true)}
-                />
-              </Suspense>
-              <OrbitControls enableZoom={false} enablePan={false} enableRotate={false} target={[0, 0.05, 0]} />
-            </Canvas>
           </div>
 
           {micError && (
